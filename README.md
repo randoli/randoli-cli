@@ -1,15 +1,71 @@
 # randoli
 
-`randoli` is the command line tool for installing and upgrading the Randoli dataplane on a Kubernetes
-cluster. It checks the cluster before an install, works out the right Helm values for it, checks an
-existing install before an upgrade, and confirms afterwards that everything came up.
+`randoli` is the command line tool for the Randoli dataplane on a Kubernetes cluster. It checks the cluster
+before an install, works out the right Helm values for it, confirms afterwards that everything came up, and
+tells you whether an installed release can be upgraded.
 
-It never changes your cluster. It reads, plans and reports, and you run `helm` yourself.
+The checks only read your cluster and work with whatever you install with: Helm, Argo CD, Flux or a pipeline.
+Two commands can also apply the chart for you; they are experimental, and `helm` is always there as the fallback.
 
 **Latest release: https://github.com/randoli/randoli-cli/releases/latest**
 
 This repository only hosts the released binaries and this documentation. Releases are built and
 published automatically from Randoli's source repository.
+
+## What it does
+
+| Capability | Command | What you get | Changes the cluster | Status |
+|---|---|---|---|---|
+| Pre-install check | `randoli pre-install-check` | What observability tooling the cluster already has (node-exporter, kube-state-metrics, Prometheus operator, OpenTelemetry, Loki, Tempo, other agents), blockers and warnings, StorageClasses, node capacity, OpenShift | No, read-only | Stable |
+| Plan | `randoli plan` | A `values.yaml` checked against the chart's schema, the install command, and a `PLAN.md` explaining each choice and what to do first | No, writes local files | Stable |
+| Pre-upgrade check | `randoli pre-upgrade-check` | Whether the installed release can move to the new chart: release state, version path, carried-over values validated against the new chart, StorageClasses, cluster scan | No, read-only | Stable |
+| Post-install check | `randoli post-install-check` | A checklist that the release is deployed, workloads are ready, nothing is crash-looping or unschedulable, and volumes are bound; waits for the rollout | No, read-only | Stable |
+| Install | `randoli install` | Applies the chart from `values.yaml` with the built-in Helm library; server-side validation, confirmation, health check at the end | Yes, after you confirm | Experimental |
+| Upgrade | `randoli upgrade` | Runs the pre-upgrade checks, then upgrades the release the same way | Yes, after you confirm | Experimental |
+| AI assistant | `randoli mcp` | An MCP server so an assistant such as Claude can run all of the above; read-only unless started with `--allow-changes` | Only with `--allow-changes` and a confirmation | Experimental for install and upgrade |
+| Self-update | `randoli self-update` | Replaces the binary with the latest verified release | The binary only | Stable |
+
+## Recommended workflow
+
+The value of the tool is in the checks: knowing what is in your cluster before you install, getting a
+configuration that matches it, and confirming that an install or upgrade came out healthy. Those steps are the
+same however the chart is applied, and we recommend everyone uses them.
+
+```
+pre-install-check  ->  plan  ->  apply  ->  post-install-check
+                                   |
+     later:  pre-upgrade-check  ->  apply  ->  post-install-check
+```
+
+- **For production, apply with GitOps.** Commit the `values.yaml` from `randoli plan` and let Argo CD, Flux or
+  your pipeline install the chart, so the change is reviewed, versioned and repeatable. `plan` also writes the
+  equivalent `helm` command.
+- **For a trial or a non-production cluster, let the tool apply it.** `randoli install` and `randoli upgrade`
+  do the apply step for you, with no `helm` binary needed. They are experimental, and if you run into any issue
+  you can use `helm` instead. Use `--dry-run` first; it validates everything against the API server and creates nothing.
+- **Checking an upgrade needs no commitment.** `pre-upgrade-check` and `post-install-check` read the Helm release
+  that is already there, so they are a safe way to see whether you can upgrade, whichever way you installed.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Recommended workflow](#recommended-workflow)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+  - [pre-install-check](#randoli-pre-install-check)
+  - [plan](#randoli-plan)
+  - [install (experimental)](#randoli-install)
+  - [pre-upgrade-check](#randoli-pre-upgrade-check)
+  - [upgrade (experimental)](#randoli-upgrade)
+  - [post-install-check](#randoli-post-install-check)
+  - [mcp (use with an AI assistant)](#randoli-mcp)
+  - [self-update](#randoli-self-update)
+  - [version](#randoli-version)
+- [Which chart version](#which-chart-version)
+- [Permissions](#permissions)
+- [Environment variables](#environment-variables)
+- [Releases](#releases)
 
 ## Install
 
@@ -56,25 +112,34 @@ by its tag: `https://github.com/randoli/randoli-cli/releases/download/<tag>/<arc
 
 ## Quick start
 
-You need a kubeconfig that points at the target cluster, and `helm` to run the install.
+You need a kubeconfig that points at the target cluster. All commands use the current context; add
+`--context <name>` or `--kubeconfig <path>` to choose another.
+
+New install, applied with your own tooling (recommended for production):
 
 ```sh
-randoli pre-install-check      # 1. scan the cluster for existing observability tooling
+randoli pre-install-check      # 1. what is already in the cluster
 randoli plan                   # 2. answer a few questions; get values.yaml and the helm command
-sh randoli-plan/install.sh     # 3. install with helm (or run the helm command it printed)
+# 3. commit values.yaml and let Argo CD, Flux or your pipeline apply it, or run randoli-plan/install.sh
 randoli post-install-check     # 4. confirm that everything came up
 ```
 
-To upgrade an existing install:
+New install, applied by the tool (experimental; for trials and non-production clusters):
 
 ```sh
-randoli pre-upgrade-check      # is the installed release ready for the new chart?
-helm upgrade ...               # the command it prints
-randoli post-install-check     # confirm the result
+randoli pre-install-check
+randoli plan
+randoli install --dry-run      # validate with the API server, create nothing
+randoli install                # shows what it will create, asks, installs, checks health
 ```
 
-All commands use your current kubeconfig context. Add `--context <name>` to pick another, or
-`--kubeconfig <path>`.
+Upgrade:
+
+```sh
+randoli pre-upgrade-check      # can the installed release move to the new chart?
+# apply with your own tooling, or: randoli upgrade (experimental)
+randoli post-install-check     # confirm the result
+```
 
 ## Commands
 
@@ -119,6 +184,38 @@ Useful flags: `--yes` accepts every default, `--answers FILE` reads answers from
 Metrics are always collected through OpenTelemetry. The plan never creates ServiceMonitors, PodMonitors or
 scrape annotations for you.
 
+### randoli install
+
+**Experimental.** If you run into any issue, you can install with an equivalent `helm install` (the
+`helm upgrade --install` command that `randoli plan` prints and writes to `randoli-plan/install.sh` does the same):
+it applies the same `values.yaml`, and the checks work the same either way. For production we recommend applying
+`values.yaml` with your own GitOps tooling (see Recommended workflow). `--dry-run` is always safe.
+
+It installs the `randoli-agent` chart with the Helm library built into the tool, so no `helm` binary or
+particular Helm version is needed.
+
+```sh
+randoli install --dry-run      # validate everything, create nothing
+randoli install                # show what will be created, ask, install, wait, check health
+randoli install --yes          # do not ask
+```
+
+It reads `values.yaml` and the release name and namespace from `randoli-plan/answers.yaml`, as written by
+`randoli plan` (override with `--values`, `--release`, `--namespace`, `--answers`). It installs the chart
+version the plan was made for, named in the header of `values.yaml`; `--chart-version` overrides that.
+
+1. It checks the values against that chart's schema, and the prerequisites the plan listed (for the SRE agent,
+   that its credentials secret exists; a missing one is a warning, since it can be created afterwards).
+2. It runs a server-side dry run: the Kubernetes API server validates every object, and the tool lists what the
+   chart would create. With `--dry-run` it stops here.
+3. It asks for confirmation, naming the cluster context, release, namespace and chart version. Without a
+   terminal it refuses unless `--yes` is given.
+4. It installs, waits (`--timeout`, 10 minutes by default) until everything is ready, and finishes with the same
+   health check as `post-install-check`. A failure prints what is wrong and where to look.
+
+The release is an ordinary Helm release: `helm list`, `helm upgrade` and the other randoli commands see it. If
+it already exists, the command says so and points to `randoli upgrade`.
+
 ### randoli pre-upgrade-check
 
 Finds the installed `randoli-agent` Helm release and says whether it is safe to upgrade to the latest
@@ -140,16 +237,62 @@ randoli pre-upgrade-check -f values.yaml      # the values file you installed wi
 | StorageClasses | classes named in your values still exist |
 | Cluster | blockers and warnings from the same scan as `pre-install-check` |
 
-It ends with the `helm upgrade` command to run, and exits with an error if any check fails.
+It ends with the `helm upgrade` command to run, and exits with an error if any check fails. It is read-only and
+works the same whoever then applies the upgrade: `randoli upgrade`, `helm`, or your GitOps tooling.
+
+### randoli upgrade
+
+**Experimental.** If you run into any issue, you can upgrade with `helm upgrade`, using the same chart version and
+`values.yaml`; `randoli pre-upgrade-check` and `randoli post-install-check` work the same either way. For
+production we recommend applying the upgrade with your own GitOps tooling (see Recommended workflow). `--dry-run`
+is always safe.
+
+```sh
+randoli upgrade --dry-run
+randoli upgrade                       # re-apply the release's own values to the new chart
+randoli upgrade -f values.yaml        # apply a values file
+```
+
+It runs the checks from `pre-upgrade-check` first and stops if one fails (`--force` overrides), validates the new
+chart with a server-side dry run, shows what will change, asks, waits, and finishes with the health check. The
+values applied are exactly the ones you give with `--values`, or, without it, the values stored in the release;
+nothing is merged behind your back. It upgrades to the latest published chart, or `--chart-version`.
 
 ### randoli post-install-check
 
-Run it after `helm install` or `helm upgrade`. `post-upgrade-check` is an alias; it is the same check.
+Run it after any install or upgrade, however it was applied (`randoli install`, `helm`, Argo CD, Flux). `post-upgrade-check` is an alias; it is the same check.
 
 It waits for the release to come up (5 minutes by default; `--timeout 0` looks once) and checks that the Helm
 release is deployed, every Deployment, DaemonSet and StatefulSet is ready and not mid-rollout, no pod is
 crash-looping, failing to pull its image, out of memory or unschedulable (with the reason), and every volume
 claim is bound. It exits with an error if anything fails.
+
+### randoli mcp
+
+Runs a [Model Context Protocol](https://modelcontextprotocol.io) server on standard input and output, so an AI
+assistant can drive the tool. It uses your kubeconfig like every other command.
+
+```sh
+claude mcp add randoli -- randoli mcp                   # read-only
+claude mcp add randoli -- randoli mcp --allow-changes   # may also install and upgrade (experimental)
+```
+
+For Claude Desktop, add `{"mcpServers": {"randoli": {"command": "randoli", "args": ["mcp"]}}}` to its configuration.
+
+| Tool | Does | Changes the cluster |
+|---|---|---|
+| `pre_install_check` | scans for existing observability tooling; returns findings and the report | no |
+| `plan` | values.yaml, the install command and what to do first, from the scan and the `answers` given | no |
+| `pre_upgrade_check` | the pre-upgrade checks for the installed release | no |
+| `post_install_check` | the health check, waiting up to `timeout_seconds` | no |
+| `install` | dry run by default; a real install needs `dry_run: false` and `confirm: true` | only with `--allow-changes` |
+| `upgrade` | same rules as `install`, after the pre-upgrade checks | only with `--allow-changes` |
+
+`install` and `upgrade` are experimental. The assistant is told so, that `helm` is the fallback, and to recommend GitOps with the plan's
+`values.yaml` for production. The server is read-only unless started with `--allow-changes`; even then every
+change needs an explicit `confirm`, and the assistant is told to ask you first, naming the context, release,
+namespace and chart version. The assistant never handles secret values: the plan lists the secrets you create
+yourself.
 
 ### randoli self-update
 
@@ -173,12 +316,16 @@ repository cannot be reached, it uses the chart built into the tool and says so.
 
 ## Permissions
 
-The tool only lists and reads: nodes, services, workloads, StorageClasses, Helm release Secrets, pods,
-volume claims and events, plus the Prometheus, OpenTelemetry and OpenShift resources it looks for.
+**Checks and plan:** read-only. The tool lists and reads nodes, services, workloads, StorageClasses, Helm release
+Secrets, pods, volume claims and events, plus the Prometheus, OpenTelemetry and OpenShift resources it looks for.
 `randoli pre-install-check rbac` and `randoli pre-upgrade-check rbac` print the exact ClusterRoles.
 
 `pre-upgrade-check` and `post-install-check` read Helm's release Secrets to find the installed version and
 the values it was installed with. Pass `--namespace` to look in one namespace only.
+
+**Install and upgrade:** these also create and update what the chart creates, which is broad (namespaces,
+workloads, RBAC, CRDs, secrets), so they need the rights `helm install` needs. If you would rather not give a
+tool that access, run the checks with the read-only role and apply the chart through GitOps.
 
 ## Environment variables
 
@@ -186,6 +333,8 @@ the values it was installed with. Pass `--namespace` to look in one namespace on
 |---|---|
 | `RANDOLI_NO_UPDATE_CHECK=1` | turn off the daily check for a newer release |
 | `RANDOLI_OFFLINE=1` | do not contact the chart repository; use the chart built into the tool |
+| `RANDOLI_CHART_REPO` | chart repository to use instead of https://helm.randoli.io, for a mirror |
+| `RANDOLI_CHART_CACHE` | schema cache directory; `-` disables the cache |
 | `RANDOLI_RELEASES_URL` | where releases are looked up, for a mirror |
 | `NO_COLOR=1` | plain output without colors |
 
