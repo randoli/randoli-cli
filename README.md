@@ -62,6 +62,7 @@ pre-install-check  ->  plan  ->  apply  ->  post-install-check
   - [mcp (use with an AI assistant)](#randoli-mcp)
   - [self-update](#randoli-self-update)
   - [version](#randoli-version)
+- [OpenShift](#openshift)
 - [Which chart version](#which-chart-version)
 - [Permissions](#permissions)
 - [Environment variables](#environment-variables)
@@ -305,6 +306,13 @@ a single line if one does. It never blocks or fails the command.
 ### randoli version
 
 Prints the CLI version and the chart version built in.
+
+## OpenShift
+
+Randoli is installed on OpenShift through Operator Hub, with an install customized for OpenShift; the upstream Helm
+chart is not supported there. On an OpenShift cluster `randoli plan` and `randoli install` stop and point you to
+Operator Hub, and `randoli pre-install-check` still runs and tells you the same. `pre-upgrade-check` and
+`post-install-check` look for a Helm release, which an Operator Hub install does not have, so they do not apply.
 
 ## Which chart version
 
